@@ -38,11 +38,12 @@ func (r *Runner) catalog(g *cli.Globals, product bool) error {
 	rows := []map[string]any{}
 	for _, p := range products {
 		factor, _ := p.Quantity(1)
+		available := p.Available()
 		unit := "un"
 		if p.SKU.Unit == 2 {
 			unit = "kg"
 		}
-		rows = append(rows, map[string]any{"productId": p.ID, "sku": "product:" + p.ID, "skuId": p.SKUID, "name": p.Name, "price": cents(p.PackPrice), "listPrice": cents(p.ReferencePrice * factor), "available": nil, "availabilityVerified": false, "seller": "", "pricePerUnit": cents(p.Price), "unit": unit, "unitMultiplier": factor, "arithmeticFactor": p.SKU.Factor, "reference": p.SKU.Reference})
+		rows = append(rows, map[string]any{"productId": p.ID, "sku": "product:" + p.ID, "skuId": p.SKUID, "name": p.Name, "price": cents(p.PackPrice), "listPrice": cents(p.ReferencePrice * factor), "available": available, "availabilityVerified": available != nil, "seller": "", "pricePerUnit": cents(p.Price), "unit": unit, "unitMultiplier": factor, "arithmeticFactor": p.SKU.Factor, "reference": p.SKU.Reference})
 	}
 	if g.CLI.JSON || g.CLI.Plain || g.CLI.Quiet {
 		if product {
@@ -217,9 +218,9 @@ func (r *Runner) cart(g *cli.Globals, action string) error {
 		if err != nil {
 			return err
 		}
-		return g.Formatter().Print(map[string]any{"dryRun": true, "action": action, "orderId": order.ID, "items": rows, "request": map[string]any{"orderId": order.ID, "items": items, "applyGiftcard": false}})
+		return g.Formatter().Print(map[string]any{"dryRun": true, "action": action, "orderId": order.ID, "items": rows, "request": order.CartUpdate(items)})
 	}
-	updated, err := r.client().UpdateCart(s.Token, order.ID, items)
+	updated, err := r.client().UpdateCart(s.Token, order, items)
 	if err != nil {
 		return err
 	}
@@ -291,13 +292,19 @@ func masked(s string) string {
 	return "****" + digits
 }
 
-func checkoutBlockers(o *bff.Order, cards []bff.PaymentMethod) []string {
+type unavailableItem struct {
+	Index int    `json:"index"`
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+}
+
+func checkoutBlockers(o *bff.Order, cards []bff.PaymentMethod) ([]string, []unavailableItem) {
 	blockers := []string{}
 	if len(cards) == 0 {
 		blockers = append(blockers, "no_saved_card: save a credit card on zonasul.com.br")
 	}
 	if o == nil || len(o.Items) == 0 {
-		return append(blockers, "empty_cart: add items first")
+		return append(blockers, "empty_cart: add items first"), nil
 	}
 	if o.AddressID == "" {
 		blockers = append(blockers, "no_delivery_address: choose delivery on zonasul.com.br")
@@ -309,13 +316,16 @@ func checkoutBlockers(o *bff.Order, cards []bff.PaymentMethod) []string {
 	if o.Subtotal.Items < minimum {
 		blockers = append(blockers, fmt.Sprintf("below_minimum: items must total at least %s", cents(minimum)))
 	}
-	for _, p := range o.Items {
-		if !p.StockAvailable || !p.SKUAvailable {
-			blockers = append(blockers, "item_unavailable: review cart")
-			break
+	var unavailable []unavailableItem
+	for i, p := range o.Items {
+		if p.CartUnavailable() {
+			unavailable = append(unavailable, unavailableItem{Index: i, ID: "product:" + p.ID, Name: p.Name})
 		}
 	}
-	return blockers
+	if len(unavailable) > 0 {
+		blockers = append(blockers, "item_unavailable: review cart")
+	}
+	return blockers, unavailable
 }
 
 func (r *Runner) checkout(g *cli.Globals) error {
@@ -338,7 +348,7 @@ func (r *Runner) checkout(g *cli.Globals) error {
 	if err != nil {
 		return err
 	}
-	blockers := checkoutBlockers(o, cards)
+	blockers, unavailable := checkoutBlockers(o, cards)
 	var card *bff.PaymentMethod
 	for i := range cards {
 		if cards[i].ID == c.Payment {
@@ -385,7 +395,7 @@ func (r *Runner) checkout(g *cli.Globals) error {
 		if err != nil {
 			return err
 		}
-		if b := checkoutBlockers(updated, cards); len(b) > 0 {
+		if b, _ := checkoutBlockers(updated, cards); len(b) > 0 {
 			return errfmt.Domain(strings.Join(b, "; "))
 		}
 		submission, err := r.client().SubmitCard(s.Token, updated, *card, *selected)
@@ -414,6 +424,9 @@ func (r *Runner) checkout(g *cli.Globals) error {
 		return err
 	}
 	result := map[string]any{"stage": "payment", "ready": len(blockers) == 0, "dryRun": true, "blockers": blockers, "items": rows, "window": selected, "settlementVerified": false}
+	if len(unavailable) > 0 {
+		result["unavailableItems"] = unavailable
+	}
 	if o != nil {
 		result["orderId"] = o.ID
 		result["itemsTotal"] = cents(o.Subtotal.Items)

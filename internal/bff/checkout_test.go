@@ -35,11 +35,15 @@ func TestCartEmptyAndInvalidResponses(t *testing.T) {
 	}
 }
 
-func TestUpdateUsesAbsoluteListAndVerifiesReadback(t *testing.T) {
+func TestUpdateSendsOnlyChangedQuantitiesAndVerifiesFullReadback(t *testing.T) {
 	for _, stale := range []bool{false, true} {
 		t.Run(map[bool]string{false: "matched", true: "stale"}[stale], func(t *testing.T) {
 			writes, reads := 0, 0
 			items := []CartItem{{SKUID: testSKU, Quantity: 0.52, Unit: 2}, {SKUID: "22222222-2222-4222-8222-222222222222", Quantity: 2, Unit: 1}}
+			before := &Order{ID: "order", Items: []Product{
+				{SKUID: items[0].SKUID, QuantityOrdered: 0.13, SKU: SKU{Unit: 2}},
+				{SKUID: items[1].SKUID, QuantityOrdered: 2, SKU: SKU{Unit: 1}},
+			}}
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/cart/update":
@@ -52,28 +56,57 @@ func TestUpdateUsesAbsoluteListAndVerifiesReadback(t *testing.T) {
 						Items   []CartItem `json:"items"`
 						Gift    bool       `json:"applyGiftcard"`
 					}
-					if json.NewDecoder(r.Body).Decode(&payload) != nil || payload.OrderID != "order" || payload.Gift || len(payload.Items) != 2 || payload.Items[0].Quantity != 0.52 {
-						t.Fatal("wrong full cart payload")
+					if json.NewDecoder(r.Body).Decode(&payload) != nil || payload.OrderID != "order" || payload.Gift ||
+						len(payload.Items) != 1 || payload.Items[0] != items[0] {
+						t.Error("wrong cart change payload")
 					}
-					respond(w, []any{map[string]any{"id": "order", "status": 1}})
-				case "/gateway/orders/order":
+					w.WriteHeader(http.StatusBadGateway)
+				case "/cart":
 					reads++
-					qty := 0.52
+					qty := 2
 					if stale {
-						qty = 0.13
+						qty = 1
 					}
 					respond(w, map[string]any{"id": "order", "status": 1, "items": []any{
-						map[string]any{"skuId": items[0].SKUID, "orderedQuantity": qty, "sku": map[string]any{"unitOfMeasure": 2}},
-						map[string]any{"skuId": items[1].SKUID, "orderedQuantity": 2, "sku": map[string]any{"unitOfMeasure": 1}},
+						map[string]any{"skuId": items[0].SKUID, "orderedQuantity": 0.52, "sku": map[string]any{"unitOfMeasure": 2}},
+						map[string]any{"skuId": items[1].SKUID, "orderedQuantity": qty, "sku": map[string]any{"unitOfMeasure": 1}},
 					}})
 				default:
 					t.Errorf("unexpected route %s", r.URL.Path)
 				}
 			}))
 			defer srv.Close()
-			_, err := New(srv.URL, srv.Client()).UpdateCart("token", "order", items)
+			_, err := New(srv.URL, srv.Client()).UpdateCart("token", before, items)
 			if (err != nil) != stale || writes != 1 || reads != 1 {
 				t.Fatalf("writes=%d reads=%d err=%v", writes, reads, err)
+			}
+		})
+	}
+}
+
+func TestClearRequiresExplicitEmptyReadbackFromSameCart(t *testing.T) {
+	for _, tc := range []struct {
+		name, readback string
+		verified       bool
+	}{
+		{"empty", `{"id":"order","status":1,"items":[]}`, true},
+		{"missing items", `{"id":"order","status":1}`, false},
+		{"replaced cart", `{"id":"other","status":1,"items":[]}`, false},
+		{"zero line still present", `{"id":"order","status":1,"items":[{"skuId":"` + testSKU + `","orderedQuantity":0}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPut {
+					respond(w, true)
+					return
+				}
+				respond(w, json.RawMessage(tc.readback))
+			}))
+			defer srv.Close()
+			before := &Order{ID: "order", Items: []Product{{SKUID: testSKU, QuantityOrdered: 1, SKU: SKU{Unit: 1}}}}
+			_, err := New(srv.URL, srv.Client()).UpdateCart("token", before, nil)
+			if (err == nil) != tc.verified {
+				t.Fatalf("verified=%v err=%v", tc.verified, err)
 			}
 		})
 	}
