@@ -45,8 +45,26 @@ type Product struct {
 	PackPrice       float64 `json:"arithmeticFactorPrice"`
 	QuantityOrdered float64 `json:"orderedQuantity"`
 	LineTotal       float64 `json:"totalPerProduct"`
-	StockAvailable  bool    `json:"isStockAvailable"`
-	SKUAvailable    bool    `json:"isSkuAvailable"`
+	StockAvailable  *bool   `json:"isStockAvailable"`
+	SKUAvailable    *bool   `json:"isSkuAvailable"`
+	Availability    string  `json:"availability"`
+}
+
+func (p Product) CartUnavailable() bool {
+	return (p.StockAvailable != nil && !*p.StockAvailable) ||
+		(p.SKUAvailable != nil && !*p.SKUAvailable)
+}
+
+func (p Product) Available() *bool {
+	if p.CartUnavailable() || p.Availability == "outOfStock" || p.Availability == "unavailableInWarehouse" {
+		available := false
+		return &available
+	}
+	if p.Availability == "available" || (p.StockAvailable != nil && p.SKUAvailable != nil) {
+		available := true
+		return &available
+	}
+	return nil
 }
 
 func (p Product) Quantity(packs int) (float64, error) {
@@ -140,7 +158,7 @@ func (c *Client) Product(id string) (*Product, error) {
 		return nil, err
 	}
 	var p Product
-	if err := c.Request(http.MethodGet, "/products/"+id, "", nil, &p); err != nil {
+	if err := c.Request(http.MethodGet, "/products/"+id+"?includeUnavailable=true", "", nil, &p); err != nil {
 		return nil, err
 	}
 	if p.ID != id || ValidID(p.SKUID) != nil {
@@ -163,38 +181,114 @@ func (o *Order) CartItems() []CartItem {
 	return items
 }
 
-func (c *Client) UpdateCart(token, id string, items []CartItem) (*Order, error) {
-	if items == nil {
-		items = []CartItem{}
+type CartUpdate struct {
+	OrderID       string     `json:"orderId"`
+	Items         []CartItem `json:"items"`
+	ApplyGiftcard bool       `json:"applyGiftcard"`
+}
+
+func (o *Order) CartUpdate(items []CartItem) CartUpdate {
+	update := CartUpdate{OrderID: o.ID, Items: []CartItem{}}
+	before := o.CartItems()
+	previous := make(map[string]CartItem, len(before))
+	for _, item := range before {
+		previous[item.SKUID] = item
 	}
-	seen := map[string]bool{}
+	for _, item := range items {
+		if previous[item.SKUID] != item {
+			update.Items = append(update.Items, item)
+		}
+		delete(previous, item.SKUID)
+	}
+	// The BFF applies item changes. Omitted SKUs keep their existing quantities.
+	for _, item := range before {
+		if _, removed := previous[item.SKUID]; removed {
+			item.Quantity = 0
+			update.Items = append(update.Items, item)
+		}
+	}
+	return update
+}
+
+func (c *Client) UpdateCart(token string, before *Order, items []CartItem) (*Order, error) {
+	want := make(map[string]CartItem, len(items))
 	for _, i := range items {
-		if ValidID(i.SKUID) != nil || seen[i.SKUID] || i.Quantity <= 0 || math.IsNaN(i.Quantity) || math.IsInf(i.Quantity, 0) || (i.Unit != 1 && i.Unit != 2) {
+		if _, duplicate := want[i.SKUID]; duplicate || i.Quantity <= 0 {
+			return nil, errfmt.Usage("invalid BFF cart item")
+		}
+		want[i.SKUID] = i
+	}
+	update := before.CartUpdate(items)
+	seen := make(map[string]bool, len(update.Items))
+	for _, i := range update.Items {
+		if ValidID(i.SKUID) != nil || seen[i.SKUID] || i.Quantity < 0 || math.IsNaN(i.Quantity) || math.IsInf(i.Quantity, 0) || (i.Unit != 1 && i.Unit != 2) {
 			return nil, errfmt.Usage("invalid BFF cart item")
 		}
 		seen[i.SKUID] = true
 	}
-	// Even a failed/ambiguous acknowledgement may have applied the absolute
-	// list. Read state once and never invite an automatic relative-add retry.
-	_ = c.Request(http.MethodPut, "/cart/update", token, map[string]any{"orderId": id, "items": items, "applyGiftcard": false}, nil)
-	order, err := c.Order(token, id)
+	var writeErr error
+	if len(update.Items) > 0 {
+		writeErr = c.request(http.MethodPut, "/cart/update", token, update, nil, cartRefusal)
+	}
+	// A failed acknowledgement may still have applied the changes.
+	order, err := c.Cart(token)
 	if err != nil {
-		return nil, errfmt.Domain("cart update submitted, readback failed; inspect cart before retrying")
+		return nil, cartUpdateError("cart readback failed", writeErr)
 	}
-	if order.Status != 1 || len(order.Items) != len(items) {
-		return nil, errfmt.Domain("cart update not verified; inspect cart before retrying")
+	if order == nil || order.ID != before.ID {
+		return nil, cartUpdateError("active cart changed", writeErr)
 	}
-	actual := map[string]CartItem{}
-	for _, i := range order.CartItems() {
-		actual[i.SKUID] = i
+	if order.Items == nil || len(order.Items) != len(want) {
+		return nil, cartUpdateError("cart line count did not match", writeErr)
 	}
-	for _, i := range items {
-		a, ok := actual[i.SKUID]
-		if !ok || a.Unit != i.Unit || math.Abs(a.Quantity-i.Quantity) > 1e-6 {
-			return nil, errfmt.Domain("cart update not verified; inspect cart before retrying")
+	for _, actual := range order.CartItems() {
+		item, ok := want[actual.SKUID]
+		if !ok || actual.Unit != item.Unit || math.Abs(actual.Quantity-item.Quantity) > 1e-6 {
+			return nil, cartUpdateError("cart SKUs, units or quantities did not match", writeErr)
 		}
+		delete(want, actual.SKUID)
 	}
 	return order, nil
+}
+
+func cartUpdateError(readback string, writeErr error) error {
+	if writeErr != nil {
+		readback += " (" + writeErr.Error() + ")"
+	}
+	return errfmt.Domain("cart update not verified: " + readback + ". Inspect cart before retrying")
+}
+
+func cartRefusal(body json.RawMessage) string {
+	type reason struct {
+		Code int    `json:"errorCode"`
+		Name string `json:"errorName"`
+	}
+	var failure struct {
+		reason
+		Details reason `json:"details"`
+	}
+	if json.Unmarshal(body, &failure) != nil {
+		return ""
+	}
+	// Report recognized stock and cart rules without echoing any server text.
+	for _, r := range []reason{failure.Details, failure.reason} {
+		name := strings.ToUpper(r.Name)
+		switch {
+		case r.Code == 1102 || r.Code == 1300 || name == "STOCK_UNAVAILABLE" || name == "STOCKUNAVAILABLE":
+			return "BFF refused cart update: stock unavailable"
+		case r.Code == 1301 || name == "INSUFFICIENTSTOCK":
+			return "BFF refused cart update: insufficient stock"
+		case r.Code == 1100 || name == "TOO_MANY_ITEMS":
+			return "BFF refused cart update: too many items"
+		case r.Code == 1101 || name == "TOO_FEW_ITEMS":
+			return "BFF refused cart update: too few items"
+		case r.Code == 1200 || name == "TOO_LOW_VALUE":
+			return "BFF refused cart update: cart value below minimum"
+		case r.Code == 1001 || r.Code == 1002 || name == "SHIPPING_POLICY_INACTIVE" || name == "SHIPPING_POLICY_UNAVAILABLE":
+			return "BFF refused cart update: shipping policy unavailable"
+		}
+	}
+	return ""
 }
 
 type Address struct {

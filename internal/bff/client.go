@@ -36,6 +36,10 @@ func New(base string, transport *http.Client) *Client {
 // Request rejects failed envelopes, redirects and missing data. Server bodies
 // and transport errors can contain account data, so errors carry status only.
 func (c *Client) Request(method, path, token string, payload, result any) error {
+	return c.request(method, path, token, payload, result, nil)
+}
+
+func (c *Client) request(method, path, token string, payload, result any, refusal func(json.RawMessage) string) error {
 	var body io.Reader
 	if payload != nil {
 		data, err := json.Marshal(payload)
@@ -59,7 +63,16 @@ func (c *Client) Request(method, path, token string, payload, result any) error 
 		return errfmt.Retryable("BFF request did not complete")
 	}
 	defer func() { _ = resp.Body.Close() }()
+	decoder := json.NewDecoder(io.LimitReader(resp.Body, 8<<20))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if refusal != nil && (resp.StatusCode == 400 || resp.StatusCode == 409 || resp.StatusCode == 422) {
+			var raw json.RawMessage
+			if decoder.Decode(&raw) == nil {
+				if message := refusal(raw); message != "" {
+					return errfmt.Domain(message)
+				}
+			}
+		}
 		switch resp.StatusCode {
 		case 401:
 			return errfmt.Auth("BFF authentication rejected; run zonasul auth login or auth code send")
@@ -81,10 +94,20 @@ func (c *Client) Request(method, path, token string, payload, result any) error 
 		Success bool            `json:"success"`
 		Data    json.RawMessage `json:"data"`
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&envelope) != nil {
+	var raw json.RawMessage
+	target := any(&envelope)
+	if refusal != nil {
+		target = &raw
+	}
+	if decoder.Decode(target) != nil || (refusal != nil && json.Unmarshal(raw, &envelope) != nil) {
 		return errfmt.Domain("BFF returned invalid JSON")
 	}
 	if !envelope.Success {
+		if refusal != nil {
+			if message := refusal(raw); message != "" {
+				return errfmt.Domain(message)
+			}
+		}
 		return errfmt.Domain("BFF did not confirm success")
 	}
 	if result != nil && (len(envelope.Data) == 0 || bytes.Equal(bytes.TrimSpace(envelope.Data), []byte("null")) || json.Unmarshal(envelope.Data, result) != nil) {

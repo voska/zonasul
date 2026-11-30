@@ -76,12 +76,18 @@ zonasul checkout payments --json
 kg (`packs × arithmeticFactor`); cart output adds `measuredQuantity` and
 `unitOfMeasure`. Prices remain integer centavos per pack; catalog `pricePerUnit`
 is the BFF selling price per kg for weight items. Window `price` remains integer
-centavos, and `start`/`end` include the store's UTC−03 offset. Search cannot
-verify regionalized stock and reports `availabilityVerified:false`; check the
-cart before checkout. Unknown catalog `available` and non-integral cart pack
-`quantity` are `null`; `quantityVerified:false` preserves the measured quantity
-for inspection. Choose the window from the current grade; availability
-and delivery charges can change.
+centavos, and `start`/`end` include the store's UTC−03 offset. Search and
+product report the catalog BFF's availability when present. Unknown stock is
+`available:null` with `availabilityVerified:false`. Use checkout preview to
+check the active cart's stock. A preview with `item_unavailable` includes
+`unavailableItems` with each affected cart `index`, product handle `id`, and
+`name`. A non-integral cart pack `quantity` is `null` with
+`quantityVerified:false` and the measured quantity remains available.
+
+`cart remove <index>`, `cart update <index> --qty 0`, and `cart clear` send
+quantity zero for the affected SKUs and verify the active cart. A cart
+mutation's dry-run `items` shows the intended cart. Its `request.items` shows
+the SKU changes that would be sent.
 
 All previews and cart dry-runs leave the cart/window/payment unchanged. A new
 cart uses the saved default address and scheduled delivery policy. The BFF's

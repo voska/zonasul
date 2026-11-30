@@ -22,6 +22,10 @@ import (
 const weightedCart = `{"id":"order","status":1,"orderAddressId":"address","shippingPolicy":{"id":"policy"},"subtotal":{"subtotal":120,"frete":17.9,"total":137.9},"items":[{"id":"11111111-1111-4111-8111-111111111111","skuId":"22222222-2222-4222-8222-222222222222","name":"Bread","orderedQuantity":0.52,"isStockAvailable":true,"isSkuAvailable":true,"sku":{"unitOfMeasure":2,"arithmeticFactor":0.13},"salePrice":10,"arithmeticFactorPrice":1.3,"totalPerProduct":5.2}]}`
 
 func checkoutServer(t *testing.T, card bool) (*Runner, func()) {
+	return checkoutServerWithCart(t, card, weightedCart)
+}
+
+func checkoutServerWithCart(t *testing.T, card bool, cart string) (*Runner, func()) {
 	t.Helper()
 	keyring.MockInit()
 	_ = keyring.Set("zonasul-cli", "bff-session", `{"email":"test@example.invalid","token":"synthetic-token"}`)
@@ -36,7 +40,7 @@ func checkoutServer(t *testing.T, card bool) (*Runner, func()) {
 		case "/users/me":
 			data = `{"id":"synthetic-user","email":"test@example.invalid"}`
 		case "/cart":
-			data = weightedCart
+			data = cart
 		case "/addresses":
 			data = `[{"id":"address","isDefault":true}]`
 		case "/payment-methods":
@@ -52,6 +56,179 @@ func checkoutServer(t *testing.T, card bool) (*Runner, func()) {
 		_, _ = w.Write([]byte(`{"success":true,"data":` + data + `}`))
 	}))
 	return &Runner{Client: bff.New(srv.URL, srv.Client()), stateDir: t.TempDir()}, srv.Close
+}
+
+func TestCheckoutPreviewNamesOnlyExplicitlyUnavailableItems(t *testing.T) {
+	cart := strings.Replace(weightedCart, `"items":[`, `"items":[
+		{"id":"33333333-3333-4333-8333-333333333333","name":"Catalog-only stock","availability":"outOfStock"},
+		{"id":"44444444-4444-4444-8444-444444444444","name":"Sold out","isStockAvailable":false},
+		{"id":"55555555-5555-4555-8555-555555555555","name":"Unavailable SKU","isSkuAvailable":false},
+	`, 1)
+	r, close := checkoutServerWithCart(t, true, cart)
+	defer close()
+	g := globals()
+	g.CLI.JSON = true
+	g.CLI.Checkout.Run.Window = 0
+	g.CLI.Checkout.Run.Payment = "card"
+
+	var runErr error
+	preview := output(t, func() { _, runErr = r.Run("checkout run", g) })
+	var result struct {
+		Ready            bool
+		Blockers         []string
+		UnavailableItems []struct {
+			Index    int
+			ID, Name string
+		}
+	}
+	var typed *errfmt.Error
+	if err := json.Unmarshal([]byte(preview), &result); err != nil ||
+		!errors.As(runErr, &typed) || typed.Code != 9 || result.Ready ||
+		!reflect.DeepEqual(result.Blockers, []string{"item_unavailable: review cart"}) {
+		t.Fatalf("preview=%s err=%v", preview, runErr)
+	}
+	items := result.UnavailableItems
+	if len(items) != 2 || items[0].Index != 1 || items[0].Name != "Sold out" ||
+		items[0].ID != "product:44444444-4444-4444-8444-444444444444" ||
+		items[1].Index != 2 || items[1].Name != "Unavailable SKU" ||
+		items[1].ID != "product:55555555-5555-4555-8555-555555555555" {
+		t.Fatalf("wrong unavailable items: %+v", items)
+	}
+}
+
+func TestCatalogReportsAvailabilityOnlyWhenExposed(t *testing.T) {
+	const id = "11111111-1111-4111-8111-111111111111"
+	const product = `"id":"` + id + `","skuId":"22222222-2222-4222-8222-222222222222","name":"Bread"`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var data string
+		switch req.URL.Path {
+		case "/products/search":
+			data = `{"items":[{` + product + `},{"isSkuAvailable":false},{"isSkuAvailable":true,"isStockAvailable":true}]}`
+		case "/products/" + id:
+			if req.URL.Query().Get("includeUnavailable") != "true" {
+				t.Error("product lookup must include out-of-stock products")
+			}
+			data = `{` + product + `,"availability":"outOfStock"}`
+		default:
+			t.Errorf("unexpected route %s", req.URL.Path)
+		}
+		_, _ = fmt.Fprintf(w, `{"success":true,"data":%s}`, data)
+	}))
+	defer srv.Close()
+	r := &Runner{Client: bff.New(srv.URL, srv.Client())}
+	g := globals()
+	g.CLI.JSON = true
+	g.CLI.Search.Query = "bread"
+	g.CLI.Search.Limit = 3
+	g.CLI.Product.SKU = "product:" + id
+
+	type availability struct {
+		Available            *bool
+		AvailabilityVerified bool
+	}
+	var runErr error
+	var search []availability
+	result := output(t, func() { _, runErr = r.Run("search <query>", g) })
+	if json.Unmarshal([]byte(result), &search) != nil || runErr != nil || len(search) != 3 ||
+		search[0].Available != nil || search[0].AvailabilityVerified ||
+		search[1].Available == nil || *search[1].Available || !search[1].AvailabilityVerified ||
+		search[2].Available == nil || !*search[2].Available || !search[2].AvailabilityVerified {
+		t.Fatalf("search=%s err=%v", result, runErr)
+	}
+	var detail availability
+	result = output(t, func() { _, runErr = r.Run("product <sku>", g) })
+	if json.Unmarshal([]byte(result), &detail) != nil || runErr != nil ||
+		detail.Available == nil || *detail.Available || !detail.AvailabilityVerified {
+		t.Fatalf("product=%s err=%v", result, runErr)
+	}
+}
+
+func TestCartRemovalCommandsSendExplicitZerosAndVerifyCart(t *testing.T) {
+	const sku = "22222222-2222-4222-8222-222222222222"
+	const other = "44444444-4444-4444-8444-444444444444"
+	const otherLine = `{"id":"33333333-3333-4333-8333-333333333333","skuId":"` + other +
+		`","name":"Milk","orderedQuantity":2,"sku":{"unitOfMeasure":1}}`
+	initial := strings.Replace(weightedCart, `"items":[`, `"items":[`+otherLine+",", 1)
+
+	for _, tc := range []struct {
+		name, command   string
+		clears, refuses bool
+	}{
+		{"remove", "cart remove <index>", false, false},
+		{"update zero", "cart update <index>", false, false},
+		{"clear", "cart clear", true, false},
+		{"refused", "cart remove <index>", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			keyring.MockInit()
+			_ = keyring.Set("zonasul-cli", "bff-session", `{"email":"test@example.invalid","token":"synthetic-token"}`)
+			paths := []string{}
+			cart := initial
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				paths = append(paths, req.Method+" "+req.URL.Path)
+				switch req.URL.Path {
+				case "/users/me":
+					_, _ = fmt.Fprint(w, `{"success":true,"data":{"id":"user","email":"test@example.invalid"}}`)
+				case "/cart":
+					_, _ = fmt.Fprintf(w, `{"success":true,"data":%s}`, cart)
+				case "/cart/update":
+					var payload struct {
+						OrderID string
+						Items   []bff.CartItem
+					}
+					want := []bff.CartItem{{SKUID: sku, Unit: 2}}
+					if tc.clears {
+						want = []bff.CartItem{{SKUID: other, Unit: 1}, {SKUID: sku, Unit: 2}}
+					}
+					if err := json.NewDecoder(req.Body).Decode(&payload); err != nil || req.Method != "PUT" ||
+						payload.OrderID != "order" || !reflect.DeepEqual(payload.Items, want) {
+						t.Errorf("wrong mutation: %+v, want %+v", payload, want)
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					if tc.refuses {
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = fmt.Fprint(w, `{"success":false,"details":{"errorCode":1300,"detail":"private-data"}}`)
+						return
+					}
+					items := otherLine
+					if tc.clears {
+						items = ""
+					}
+					cart = weightedCart[:strings.Index(weightedCart, `"items":[`)] + `"items":[` + items + `]}`
+					_, _ = fmt.Fprint(w, `{"success":true,"data":[]}`)
+				default:
+					t.Errorf("unexpected route %s", req.URL.Path)
+				}
+			}))
+			defer srv.Close()
+			r := &Runner{Client: bff.New(srv.URL, srv.Client()), stateDir: t.TempDir()}
+			g := globals()
+			g.CLI.JSON = true
+			g.CLI.Cart.Remove.Index = 1
+			g.CLI.Cart.Update.Index = 1
+			g.CLI.Cart.Update.Qty = 0
+			var runErr error
+			result := output(t, func() { _, runErr = r.Run(tc.command, g) })
+			if tc.refuses {
+				var typed *errfmt.Error
+				if !errors.As(runErr, &typed) || typed.Code != 9 || !strings.Contains(runErr.Error(), "stock unavailable") ||
+					strings.Contains(runErr.Error(), "private-data") || result != "" {
+					t.Fatalf("result=%s err=%v", result, runErr)
+				}
+			} else {
+				var rows []struct{ Name string }
+				if json.Unmarshal([]byte(result), &rows) != nil || runErr != nil ||
+					(tc.clears && len(rows) != 0) || (!tc.clears && (len(rows) != 1 || rows[0].Name != "Milk")) {
+					t.Fatalf("cart=%s err=%v", result, runErr)
+				}
+			}
+			want := []string{"GET /users/me", "GET /cart", "PUT /cart/update", "GET /cart"}
+			if !reflect.DeepEqual(paths, want) {
+				t.Fatalf("requests=%v want=%v", paths, want)
+			}
+		})
+	}
 }
 
 func TestCheckoutPreviewReachesPaymentWithoutWriting(t *testing.T) {
@@ -308,6 +485,9 @@ func TestAddResolvesProductToDistinctSKUAndVerifiesCompleteCart(t *testing.T) {
 				case "/users/me":
 					data = map[string]any{"id": "synthetic-user", "email": "test@example.invalid"}
 				case "/cart":
+					if writes > 0 {
+						reads++
+					}
 					if active {
 						data = cart
 					} else {
@@ -333,25 +513,21 @@ func TestAddResolvesProductToDistinctSKUAndVerifiesCompleteCart(t *testing.T) {
 					var payload struct {
 						Items []bff.CartItem `json:"items"`
 					}
-					if json.NewDecoder(r.Body).Decode(&payload) != nil {
-						t.Fatal("invalid cart payload")
+					if json.NewDecoder(r.Body).Decode(&payload) != nil ||
+						len(payload.Items) != 1 || payload.Items[0].SKUID != bread.SKUID {
+						t.Error("expected a change for the resolved SKU only")
+						w.WriteHeader(http.StatusBadRequest)
+						return
 					}
-					if mode == "append" && len(payload.Items) != 2 {
-						t.Error("lost existing cart line")
-					}
-					products := map[string]bff.Product{bread.SKUID: bread}
-					for _, p := range cart.Items {
-						products[p.SKUID] = p
-					}
-					cart.Items = nil
-					for _, i := range payload.Items {
-						p := products[i.SKUID]
-						p.QuantityOrdered = i.Quantity
-						cart.Items = append(cart.Items, p)
+					added := bread
+					added.QuantityOrdered = payload.Items[0].Quantity
+					if mode == "merge" {
+						cart.Items[0] = added
+					} else {
+						cart.Items = append(cart.Items, added)
 					}
 					data = []bff.Order{cart}
 				case "/gateway/orders/order":
-					reads++
 					data = cart
 				default:
 					t.Errorf("unexpected route %s", r.URL.Path)
